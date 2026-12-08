@@ -17,8 +17,12 @@ import base64
 import os
 import re
 import tempfile
+from http.cookiejar import MozillaCookieJar
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin
+from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
 from pathlib import Path
-from urllib.parse import urlparse
+from instagram_urls import InstagramURLInvalid, normalizar_url_instagram as _normalizar_url
 
 import yt_dlp
 
@@ -36,36 +40,11 @@ class InstagramImportError(RuntimeError):
     """Erro esperado e seguro para mostrar ao usuário."""
 
 
-_DOMINIOS = {
-    "instagram.com",
-    "www.instagram.com",
-    "m.instagram.com",
-}
-_PADRAO_REEL = re.compile(r"^/(?:reel|reels|p)/[A-Za-z0-9_-]+/?$")
-
-
 def normalizar_url_instagram(url: str) -> str:
-    url = (url or "").strip()
-    if not url:
-        raise InstagramImportError("Cole o link do Reels.")
-
     try:
-        parsed = urlparse(url)
-    except Exception as exc:
-        raise InstagramImportError("Link do Instagram inválido.") from exc
-
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or host not in _DOMINIOS:
-        raise InstagramImportError("Use um link válido do Instagram.")
-
-    caminho = parsed.path.rstrip("/")
-    if not _PADRAO_REEL.match(caminho):
-        raise InstagramImportError(
-            "Esse link não parece ser de um Reels ou publicação do Instagram."
-        )
-
-    # Remove ?igsh=, utm e demais parâmetros de rastreamento.
-    return f"https://www.instagram.com{caminho}/"
+        return _normalizar_url(url)
+    except InstagramURLInvalid as exc:
+        raise InstagramImportError(str(exc)) from exc
 
 
 def _criar_arquivo_cookies_temporario() -> str | None:
@@ -107,6 +86,61 @@ def _criar_arquivo_cookies_temporario() -> str | None:
         return arquivo.name
     finally:
         arquivo.close()
+
+
+class _SemRedirecionamento(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolver_link_compartilhado(url: str, cookiefile: str | None = None) -> str:
+    """Resolve apenas redirecionamentos para posts ou shares do Instagram."""
+    atual = normalizar_url_instagram(url)
+    if not atual.startswith("https://www.instagram.com/share/"):
+        return atual
+    handlers = [_SemRedirecionamento()]
+    if cookiefile:
+        jar = MozillaCookieJar(cookiefile)
+        try:
+            jar.load(ignore_discard=True, ignore_expires=False)
+        except (OSError, ValueError) as exc:
+            raise InstagramImportError("Não foi possível ler os cookies para resolver o link compartilhado.") from exc
+        handlers.append(HTTPCookieProcessor(jar))
+    opener = build_opener(*handlers)
+    vistos = set()
+    for _ in range(5):
+        if atual in vistos:
+            break
+        vistos.add(atual)
+        req = Request(atual, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html", "Accept-Language": "pt-BR,pt;q=0.9"})
+        try:
+            with opener.open(req, timeout=10) as resposta:
+                # Não baixa o corpo da página: só precisamos do redirecionamento.
+                destino = resposta.geturl()
+                if destino != atual:
+                    candidato = normalizar_url_instagram(destino)
+                    if not candidato.startswith("https://www.instagram.com/share/"):
+                        return candidato
+                break
+        except HTTPError as exc:
+            location = exc.headers.get("Location")
+            codigo = exc.code
+            exc.close()
+            if codigo not in (301, 302, 303, 307, 308) or not location:
+                break
+            try:
+                candidato = normalizar_url_instagram(urljoin(atual, location))
+            except InstagramImportError:
+                break
+            if not candidato.startswith("https://www.instagram.com/share/"):
+                return candidato
+            atual = candidato
+        except (URLError, TimeoutError, OSError):
+            break
+    raise InstagramImportError(
+        "O link de compartilhamento é válido, mas o Instagram não revelou a URL do vídeo. "
+        "Abra o link no navegador e copie a URL final (/reel/ ou /p/), ou envie o MP4."
+    )
 
 
 def _erro_resposta_instagram_invalida(mensagem: str) -> bool:
@@ -266,6 +300,7 @@ def baixar_video_instagram(
                     "INSTAGRAM_COOKIES_B64 foi lido, mas não contém sessionid para instagram.com. "
                     "Exporte novamente os cookies com o Instagram conectado."
                 )
+        url_limpa = _resolver_link_compartilhado(url_limpa, cookiefile)
         try:
             info = _executar_download(
                 url_limpa, template, limite_bytes, limite_mb, cookiefile=cookiefile
