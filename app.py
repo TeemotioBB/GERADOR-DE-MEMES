@@ -23,6 +23,7 @@ import binascii
 import base64
 from flask import Flask, request, send_file, render_template, jsonify
 from werkzeug.utils import secure_filename
+from instagram_urls import InstagramURLInvalid, normalizar_url_instagram
 
 app = Flask(__name__)
 
@@ -1469,18 +1470,17 @@ def _executar_importacao_instagram(job_id, url):
 
 @app.route("/importar-instagram/health", methods=["GET"])
 def health_importacao_instagram():
-    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "diagnostico-2"})
+    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "share-3"})
 
 
 @app.route("/importar-instagram", methods=["POST"])
 def importar_instagram():
     app.logger.warning("IMPORTAR_INSTAGRAM POST recebido: origem=%s", request.headers.get("Origin", "mesma origem"))
     dados = request.get_json(silent=True) or {}
-    url = str(dados.get("url") or "").strip()
-    if not url or len(url) > 2048 or not __import__("re").match(
-        r"^https?://(?:www\.)?instagram\.com/(?:reel|reels|p)/[A-Za-z0-9_-]+", url, __import__("re").I
-    ):
-        return jsonify({"erro": "Informe um link válido de Reels do Instagram."}), 400
+    try:
+        url = normalizar_url_instagram(str(dados.get("url") or ""))
+    except InstagramURLInvalid as exc:
+        return jsonify({"erro": str(exc)}), 400
     chave_cliente = str(dados.get("request_id") or "")
     if chave_cliente and (len(chave_cliente) > 100 or not all(c.isalnum() or c in "-_" for c in chave_cliente)):
         return jsonify({"erro": "Identificador de requisição inválido."}), 400
