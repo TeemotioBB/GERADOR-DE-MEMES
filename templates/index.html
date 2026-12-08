@@ -1005,9 +1005,28 @@ https://www.instagram.com/reel/..."></textarea>
   verificarAgente();
 
   function extrairLinksInstagram(texto){
-    const encontrados = texto.match(/https?:\/\/(?:www\.)?instagram\.com\/(?:reel|reels|p)\/[^\s<>"]+/gi) || [];
-    const limpos = encontrados.map(link => link.trim().replace(/[),.;]+$/, ''));
-    return [...new Set(limpos)];
+    // Aceita links completos, sem protocolo, mobile e colados junto com texto.
+    const encontrados = texto.match(/(?<![A-Za-z0-9_.@:/-])(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/[^\s<>"'\u200B-\u200D\uFEFF]+/gi) || [];
+    const links = new Set();
+    for (let candidato of encontrados){
+      candidato = candidato.replace(/[),.;]+$/, '');
+      if (!/^https?:\/\//i.test(candidato)) candidato = 'https://' + candidato;
+      try {
+        const url = new URL(candidato);
+        if (!['instagram.com','www.instagram.com','m.instagram.com'].includes(url.hostname) || url.username || url.password || url.port) continue;
+        const share = url.pathname.match(/^\/share(?:\/(reel|reels|p))?\/([A-Za-z0-9_-]+)\/?$/i);
+        if (share) {
+          const prefixo = share[1] ? `/share/${share[1].toLowerCase()}` : '/share';
+          links.add(`https://www.instagram.com${prefixo}/${share[2]}/`);
+          continue;
+        }
+        const match = url.pathname.match(/^\/(?:[A-Za-z0-9_.]+\/)?(reel|reels|p)\/([A-Za-z0-9_-]+)\/?$/i);
+        if (!match) continue;
+        const tipo = match[1].toLowerCase() === 'p' ? 'p' : 'reel';
+        links.add(`https://www.instagram.com/${tipo}/${match[2]}/`);
+      } catch (_) { /* ignora candidato inválido */ }
+    }
+    return [...links];
   }
 
   async function aguardarImportacaoInstagram(jobId){
@@ -1040,7 +1059,7 @@ https://www.instagram.com/reel/..."></textarea>
     const links = extrairLinksInstagram(inputInstagram.value);
 
     if (!links.length){
-      statusImportar.textContent = 'Cole pelo menos um link válido do Instagram.';
+      statusImportar.textContent = 'Cole um link de Reels, publicação ou compartilhamento do Instagram (ex.: instagram.com/share/ABC123), não o perfil ou feed.';
       statusImportar.className = 'importar-status erro';
       inputInstagram.focus();
       return;
