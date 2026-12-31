@@ -1431,6 +1431,9 @@ IMPORTACOES_LOCK = threading.Lock()
 IMPORTACOES = {}
 DOWNLOAD_INSTAGRAM_LOCK = threading.Lock()
 INSTAGRAM_PAUSA_ATE = 0.0
+INSTAGRAM_429_SEGUIDOS = 0
+INSTAGRAM_PAUSA_BASE = 15 * 60
+INSTAGRAM_PAUSA_MAX = 6 * 60 * 60
 IMPORTACOES_TTL = 3600
 
 
@@ -1440,13 +1443,13 @@ def _pausa_instagram():
     if segundos > 0:
         return {
             "codigo": "instagram_429", "retry_after": segundos,
-            "erro": "O Instagram limitou as requisições (HTTP 429). Tente mais tarde ou envie o vídeo em MP4.",
+            "erro": f"O Instagram limitou as requisições (HTTP 429). Tente novamente em {math.ceil(segundos / 60)} min ou envie o vídeo em MP4.",
         }
     return None
 
 
 def _executar_importacao_instagram(job_id, url):
-    global INSTAGRAM_PAUSA_ATE
+    global INSTAGRAM_PAUSA_ATE, INSTAGRAM_429_SEGUIDOS
     entrada = None
     try:
         with DOWNLOAD_INSTAGRAM_LOCK:
@@ -1464,7 +1467,12 @@ def _executar_importacao_instagram(job_id, url):
             }, timeout=300)
             if retorno.get("codigo") == "instagram_429":
                 with IMPORTACOES_LOCK:
-                    espera = max(1, int(retorno.get("retry_after") or 60))
+                    INSTAGRAM_429_SEGUIDOS += 1
+                    # 15, 30, 60 min... até 6 h; respeita um Retry-After maior.
+                    espera = min(INSTAGRAM_PAUSA_BASE * 2 ** min(INSTAGRAM_429_SEGUIDOS - 1, 5),
+                                 INSTAGRAM_PAUSA_MAX)
+                    if retorno.get("com_cabecalho"):
+                        espera = max(espera, int(retorno.get("retry_after") or 0))
                     INSTAGRAM_PAUSA_ATE = time.monotonic() + espera
                     IMPORTACOES[job_id].update(estado="erro", **_pausa_instagram())
                 app.logger.warning(
@@ -1488,6 +1496,7 @@ def _executar_importacao_instagram(job_id, url):
             if not entrada or not os.path.isfile(entrada):
                 raise RuntimeError("O importador não retornou o vídeo baixado.")
             with IMPORTACOES_LOCK:
+                INSTAGRAM_429_SEGUIDOS = 0
                 IMPORTACOES[job_id]["estado"] = "analisando"
         resultado = _analisar_arquivo(entrada, nome, job_id)
         with IMPORTACOES_LOCK:
