@@ -40,20 +40,6 @@ class InstagramImportError(RuntimeError):
     """Erro esperado e seguro para mostrar ao usuário."""
 
 
-AVISO_429 = (
-    "O Instagram limitou as solicitações (HTTP 429). "
-    "Aguarde antes de tentar de novo ou envie o MP4 diretamente."
-)
-
-
-def _limite_instagram(erro: Exception) -> bool:
-    texto = str(erro).lower()
-    return (getattr(erro, "code", None) == 429
-            or bool(re.search(r"\bhttp(?: error| status)?[: ]+429\b", texto))
-            or "too many requests" in texto
-            or texto.strip() == "rate-limit reached")
-
-
 def normalizar_url_instagram(url: str) -> str:
     try:
         return _normalizar_url(url)
@@ -140,8 +126,6 @@ def _resolver_link_compartilhado(url: str, cookiefile: str | None = None) -> str
             location = exc.headers.get("Location")
             codigo = exc.code
             exc.close()
-            if codigo == 429:
-                raise InstagramImportError(AVISO_429) from exc
             if codigo not in (301, 302, 303, 307, 308) or not location:
                 break
             try:
@@ -182,6 +166,9 @@ def _erro_pede_autenticacao(mensagem: str) -> bool:
         "401: unauthorized",
         "http error 403",
         "403: forbidden",
+        "http error 429",
+        "too many requests",
+        "rate-limit reached",
     )
     return any(sinal in texto for sinal in sinais)
 
@@ -268,16 +255,12 @@ def _executar_download(
         # Algumas respostas do Instagram falham apenas com determinada
         # impressão digital TLS. Tenta o transporte padrão UMA vez também
         # para respostas vazias/JSON inválido, sem trocar cookies ou URL.
-        if _limite_instagram(exc):
-            raise
         motivo = str(exc).lower()
         if ("impersonat" in motivo or "401" in motivo or "403" in motivo
                 or _erro_resposta_instagram_invalida(motivo)):
             try:
                 return _rodar(False)
             except Exception as erro_fallback:
-                if _limite_instagram(erro_fallback):
-                    raise
                 # Preserva erro mais útil se o fallback também falhar.
                 if _erro_resposta_instagram_invalida(motivo) and not _erro_resposta_instagram_invalida(str(erro_fallback)):
                     raise exc from erro_fallback
@@ -322,11 +305,7 @@ def baixar_video_instagram(
             info = _executar_download(
                 url_limpa, template, limite_bytes, limite_mb, cookiefile=cookiefile
             )
-        except Exception as erro:
-            if _limite_instagram(erro):
-                raise InstagramImportError(AVISO_429) from erro
-            if not isinstance(erro, yt_dlp.utils.DownloadError):
-                raise
+        except yt_dlp.utils.DownloadError as erro:
             mensagem = str(erro)
             if "limite" in mensagem.lower() or "too large" in mensagem.lower():
                 raise InstagramImportError(
