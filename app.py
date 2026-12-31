@@ -1432,11 +1432,34 @@ IMPORTACOES_SEMAFORO = threading.BoundedSemaphore(2)
 IMPORTACOES_TTL = 3600
 
 
+# Pausa preventiva do importador manual, compartilhada pelas threads do Gunicorn.
+_IMPORTACAO_PAUSA_ATE = 0.0
+_IMPORTACAO_PAUSA_SEGUNDOS = 300
+
+
+def _pausa_importacao_locked():
+    restante = _IMPORTACAO_PAUSA_ATE - time.monotonic()
+    if restante <= 0:
+        return 0, ""
+    from math import ceil
+    segundos = ceil(restante)
+    return segundos, (
+        f"Após a limitação do Instagram (HTTP 429), o aplicativo pausou as importações "
+        f"por link. Tempo restante da pausa: {segundos // 60}min {segundos % 60:02d}s. "
+        "Você pode enviar o MP4 agora."
+    )
+
+
 def _executar_importacao_instagram(job_id, url):
+    global _IMPORTACAO_PAUSA_ATE
     entrada = None
     try:
         with IMPORTACOES_SEMAFORO:
             with IMPORTACOES_LOCK:
+                _, aviso = _pausa_importacao_locked()
+                if aviso:
+                    IMPORTACOES[job_id].update(estado="erro", erro=aviso)
+                    return
                 IMPORTACOES[job_id]["estado"] = "baixando"
             retorno = _worker_json(INSTAGRAM_WORKER, {
                 "url": url,
@@ -1445,6 +1468,13 @@ def _executar_importacao_instagram(job_id, url):
                 "limite_mb": MAX_VIDEO_UPLOAD_MB,
             }, timeout=300)
             if not retorno.get("ok"):
+                if retorno.get("esperado") and "(HTTP 429)" in str(retorno.get("erro")):
+                    with IMPORTACOES_LOCK:
+                        _IMPORTACAO_PAUSA_ATE = time.monotonic() + _IMPORTACAO_PAUSA_SEGUNDOS
+                        _, aviso = _pausa_importacao_locked()
+                        IMPORTACOES[job_id].update(estado="erro", erro=aviso)
+                    app.logger.warning("Instagram HTTP 429 na tarefa %s. Pausa de %ss", job_id[:8], _IMPORTACAO_PAUSA_SEGUNDOS)
+                    return
                 raise RuntimeError(str(retorno.get("erro") or "Falha ao importar o Reels."))
             entrada = str(retorno.get("path") or "")
             nome = str(retorno.get("nome") or "reel.mp4")
@@ -1470,7 +1500,7 @@ def _executar_importacao_instagram(job_id, url):
 
 @app.route("/importar-instagram/health", methods=["GET"])
 def health_importacao_instagram():
-    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "share-3"})
+    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "pausa-429"})
 
 
 @app.route("/importar-instagram", methods=["POST"])
@@ -1493,6 +1523,9 @@ def importar_instagram():
             for existente_id, tarefa in IMPORTACOES.items():
                 if tarefa.get("request_id") == chave_cliente:
                     return jsonify({"job_id": existente_id, "estado": tarefa["estado"]}), 202
+        segundos, aviso = _pausa_importacao_locked()
+        if segundos:
+            return jsonify({"erro": aviso}), 429, {"Retry-After": str(segundos)}
         ativas = sum(t["estado"] not in ("erro", "concluido") for t in IMPORTACOES.values())
         if ativas >= 4:
             return jsonify({"erro": "Há muitas importações em andamento. Tente novamente em instantes."}), 429
