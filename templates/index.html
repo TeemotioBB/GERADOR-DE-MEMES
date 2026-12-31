@@ -204,6 +204,7 @@
     background:#d1e2f8;
     transform:translateY(-1px);
   }
+  #btnArquivo{background:#fff;border-color:#bdcad8;font-size:14px;color:#203b61;padding:10px;}
   .btn-importar:disabled{opacity:.55;cursor:not-allowed;}
   .importar-status{font-size:12px;color:var(--cinza);margin-top:9px;min-height:17px;line-height:1.4;}
   .importar-status.erro{color:var(--erro);}
@@ -504,8 +505,10 @@
           placeholder="https://www.instagram.com/reel/...
 https://www.instagram.com/reel/..."></textarea>
         <button class="btn-importar" id="btnImportar" type="button">Importar Reels</button>
+        <input type="file" id="arquivosVideo" accept="video/*,.mp4" multiple hidden>
+        <button class="btn-importar" id="btnArquivo" type="button">Enviar vídeo do dispositivo (MP4)</button>
       </div>
-      <div class="importar-status" id="statusImportar"></div>
+      <div class="importar-status" role="status" id="statusImportar"></div>
     </div>
 
     <div class="lista" id="lista"></div>
@@ -585,7 +588,13 @@ https://www.instagram.com/reel/..."></textarea>
 
   btnRodar.addEventListener('click', iniciarAutomacaoReels);
   btnCancelarAuto.addEventListener('click', cancelarAutomacaoReels);
-  btnImportar.addEventListener('click', importarInstagram);
+  btnImportar.addEventListener('click', () => importarInstagram());
+  const arquivosVideo = document.getElementById('arquivosVideo');
+  document.getElementById('btnArquivo').addEventListener('click', () => arquivosVideo.click());
+  arquivosVideo.addEventListener('change', () => {
+    adicionar(arquivosVideo.files);
+    arquivosVideo.value = '';
+  });
 
   // O campo de links fica sempre editável, mesmo enquanto outro lote importa.
   // Não interceptamos o evento paste: o navegador/iOS cuida da colagem nativa.
@@ -1006,7 +1015,7 @@ https://www.instagram.com/reel/..."></textarea>
 
   function extrairLinksInstagram(texto){
     // Aceita links completos, sem protocolo, mobile e colados junto com texto.
-    const encontrados = texto.match(/(?<![A-Za-z0-9_.@:/-])(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/[^\s<>"'\u200B-\u200D\uFEFF]+/gi) || [];
+    const encontrados = texto.match(/(?<![A-Za-z0-9_.@:/-])(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/[^\s<>"'\[\]\\\u200B-\u200D\uFEFF]+/gi) || [];
     const links = new Set();
     for (let candidato of encontrados){
       candidato = candidato.replace(/[),.;]+$/, '');
@@ -1039,7 +1048,12 @@ https://www.instagram.com/reel/..."></textarea>
           {method:'GET', cache:'no-store'}, 15000);
         falhasConexao = 0;
         if (status.estado === 'concluido') return status.resultado;
-        if (status.estado === 'erro') throw new Error(status.erro || 'Falha na importação.');
+        if (status.estado === 'erro'){
+          const erro = new Error(status.erro || 'Falha na importação.');
+          erro.codigo = status.codigo;
+          erro.dados = status;
+          throw erro;
+        }
         statusImportar.textContent = status.estado === 'analisando'
           ? 'Vídeo baixado. Analisando o Reels...'
           : status.estado === 'baixando'
@@ -1055,8 +1069,24 @@ https://www.instagram.com/reel/..."></textarea>
     throw new Error('A importação excedeu 8 minutos. Verifique os logs do Railway.');
   }
 
-  async function importarInstagram(){
-    const links = extrairLinksInstagram(inputInstagram.value);
+  function pausarImportacao(segundos){
+    const fim = Date.now() + segundos * 1000;
+    function atualizar(){
+      const restante = Math.ceil((fim - Date.now()) / 1000);
+      if (restante <= 0){
+        btnImportar.textContent = 'Importar Reels';
+        btnImportar.disabled = false;
+        return;
+      }
+      btnImportar.textContent = `Aguarde ${restante} s para tentar novamente`;
+      setTimeout(atualizar, 1000);
+    }
+    atualizar();
+  }
+
+  async function importarInstagram(repetir = null){
+    if (btnImportar.disabled) return;
+    const links = repetir ? [repetir.urlInstagram] : extrairLinksInstagram(inputInstagram.value);
 
     if (!links.length){
       statusImportar.textContent = 'Cole um link de Reels, publicação ou compartilhamento do Instagram (ex.: instagram.com/share/ABC123), não o perfil ou feed.';
@@ -1072,7 +1102,9 @@ https://www.instagram.com/reel/..."></textarea>
       return;
     }
 
-    const lote = links.map((url, indice) => {
+    // O campo fica livre para colar mais links durante a importação.
+    if (!repetir) inputInstagram.value = '';
+    const lote = repetir ? [repetir] : links.map((url, indice) => {
       const it = {
         localId: proximoId++, file: null,
         nome: `Reels do Instagram ${indice + 1}`, urlInstagram: url,
@@ -1148,6 +1180,23 @@ https://www.instagram.com/reel/..."></textarea>
         render();
         if (it.frame) lerLegenda(it);
       } catch(err){
+        if (err.codigo === 'instagram_429'){
+          // Preserva o link atual e os ainda não enviados, sem repetir os concluídos.
+          if (repetir){
+            it.estado = 'erro_analise';
+            it.msgErro = err.message;
+          } else {
+            const pendentes = lote.slice(i).filter(item => itens.includes(item));
+            itens = itens.filter(item => !pendentes.includes(item));
+            inputInstagram.value = [...pendentes.map(item => item.urlInstagram),
+              inputInstagram.value].filter(Boolean).join('\n');
+          }
+          render();
+          statusImportar.textContent = err.message + (repetir ? '' : ' Os links pendentes ficaram no campo acima.');
+          statusImportar.className = 'importar-status erro';
+          pausarImportacao(err.dados.retry_after ?? 60);
+          return;
+        }
         falhas++;
         it.estado = 'erro_analise';
         it.msgErro = err.name === 'AbortError'
@@ -1157,7 +1206,6 @@ https://www.instagram.com/reel/..."></textarea>
       }
     }
 
-    inputInstagram.value = '';
     statusImportar.textContent = falhas
       ? `${sucessos} vídeo(s) importado(s) e ${falhas} com erro.`
       : `${sucessos} vídeo(s) importado(s) com sucesso. As legendas estão sendo lidas automaticamente.`;
@@ -1171,7 +1219,7 @@ https://www.instagram.com/reel/..."></textarea>
     const limiteBytes = 200 * 1024 * 1024;
 
     for (const f of fileList){
-      if (!f.type.startsWith('video/')) continue;
+      if (!f.type.startsWith('video/') && !/\.mp4$/i.test(f.name)) continue;
 
       if (f.size > limiteBytes){
         alert(`O arquivo "${f.name}" ultrapassa o limite de 200 MB.`);
@@ -1389,9 +1437,11 @@ https://www.instagram.com/reel/..."></textarea>
     div.innerHTML = `
       <button class="remover" title="Remover">×</button>
       <div class="item-topo">
-        <span class="item-nome" title="${it.nome}">${it.nome}</span>
+        <span class="item-nome"></span>
         <span class="badge ${b[0]}">${b[1]}</span>
       </div>`;
+    const nomeItem = div.querySelector('.item-nome');
+    nomeItem.textContent = nomeItem.title = it.nome;
 
     const corpo = document.createElement('div');
     corpo.className = 'corpo';
@@ -1466,6 +1516,14 @@ https://www.instagram.com/reel/..."></textarea>
       btnTentar.className = 'btn-ler';
       btnTentar.innerHTML = '↻ Tentar novamente';
       btnTentar.addEventListener('click', () => {
+        if (it.urlInstagram && !it.file){
+          if (btnImportar.disabled){
+            statusImportar.scrollIntoView({block: 'center'});
+            return;
+          }
+          importarInstagram(it);
+          return;
+        }
         it.estado = 'analisando';
         it.msgErro = '';
         render();
