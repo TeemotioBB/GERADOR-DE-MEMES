@@ -20,6 +20,11 @@ def main():
         print(json.dumps({
             "ok": False, "esperado": True, "codigo": "instagram_429",
             "erro": str(exc), "retry_after": exc.segundos,
+            "etapa": exc.etapa, "com_cabecalho": exc.com_cabecalho,
+        }, ensure_ascii=False))
+    except instagram_import.InstagramSessionError as exc:
+        print(json.dumps({
+            "ok": False, "esperado": True, "codigo": "instagram_sessao", "erro": str(exc),
         }, ensure_ascii=False))
     except instagram_import.InstagramImportError as exc:
         # Erro esperado (URL inválida, cookies, bloqueio) continua amigável na interface.

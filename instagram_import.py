@@ -21,7 +21,7 @@ import tempfile
 import time
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
 from pathlib import Path
 from instagram_urls import InstagramURLInvalid, normalizar_url_instagram as _normalizar_url
@@ -44,6 +44,30 @@ class InstagramImportError(RuntimeError):
     """Erro esperado e seguro para mostrar ao usuário."""
 
 
+class InstagramSessionError(InstagramImportError):
+    """A sessão configurada não pôde ser usada pelo importador."""
+
+
+def _etapa_instagram(url):
+    """Produz somente rótulos fixos. Não registrar URLs, parâmetros ou cookies."""
+    partes = urlsplit(url or "")
+    caminho = partes.path.lower()
+    host = partes.hostname or ""
+    if host.endswith((".cdninstagram.com", ".fbcdn.net")):
+        return "arquivo_midia"
+    if host != "instagram.com" and not host.endswith(".instagram.com"):
+        return "outra"
+    if caminho.startswith("/accounts/login"):
+        return "login"
+    if caminho.startswith("/api/v1/media/"):
+        return "api_midia"
+    if caminho.startswith("/api/"):
+        return "api_consulta"
+    if caminho in ("", "/"):
+        return "pagina_inicial"
+    return "pagina_publicacao"
+
+
 def _segundos_de_espera(valor):
     """Retry-After pode ser uma duração em segundos ou uma data HTTP."""
     if valor:
@@ -58,8 +82,10 @@ def _segundos_de_espera(valor):
 
 
 class InstagramRateLimitError(InstagramImportError):
-    def __init__(self, retry_after=None):
+    def __init__(self, retry_after=None, etapa="indeterminada"):
         self.segundos = _segundos_de_espera(retry_after)
+        self.etapa = etapa
+        self.com_cabecalho = bool(retry_after)
         super().__init__(
             "O Instagram limitou as requisições (HTTP 429). "
             "Tente mais tarde ou envie o vídeo em MP4."
@@ -67,6 +93,18 @@ class InstagramRateLimitError(InstagramImportError):
 
 
 class _InstagramDL(yt_dlp.YoutubeDL):
+    def report_warning(self, message, only_once=False):
+        # O extrator da versão fixada descarta a sessão depois deste aviso
+        # e tenta de novo anonimamente. Preserve a causa da primeira falha.
+        if (self.params.get("cookiefile") and
+                "The provided Instagram account cookies are no longer valid" in message):
+            raise InstagramSessionError(
+                "O importador não conseguiu usar a sessão do Instagram. "
+                "Confira o login no Instagram e atualize os cookies no Railway. "
+                "A importação foi interrompida antes de tentar sem login."
+            )
+        return super().report_warning(message, only_once=only_once)
+
     def urlopen(self, req):
         # Interrompe inclusive consultas opcionais do extrator no primeiro 429.
         try:
@@ -75,8 +113,9 @@ class _InstagramDL(yt_dlp.YoutubeDL):
             if exc.status != 429:
                 raise
             espera = exc.response.headers.get("Retry-After")
+            etapa = _etapa_instagram(exc.response.url)
             exc.close()
-            raise InstagramRateLimitError(espera) from exc
+            raise InstagramRateLimitError(espera, etapa) from exc
 
 
 def normalizar_url_instagram(url: str) -> str:
@@ -97,7 +136,7 @@ def _criar_arquivo_cookies_temporario() -> str | None:
         try:
             conteudo = base64.b64decode(cookies_b64, validate=True).decode("utf-8")
         except Exception as exc:
-            raise InstagramImportError(
+            raise InstagramSessionError(
                 "A variável INSTAGRAM_COOKIES_B64 está inválida. Gere novamente o Base64 do cookies.txt."
             ) from exc
     elif cookies_raw:
@@ -108,7 +147,7 @@ def _criar_arquivo_cookies_temporario() -> str | None:
         return None
 
     if "# Netscape HTTP Cookie File" not in conteudo and "\t.instagram.com\t" not in conteudo:
-        raise InstagramImportError(
+        raise InstagramSessionError(
             "Os cookies do Instagram não parecem estar no formato Netscape cookies.txt."
         )
 
@@ -138,10 +177,10 @@ def _ler_sessao(cookiefile: str) -> YoutubeDLCookieJar:
     try:
         jar.load()
     except (OSError, ValueError) as exc:
-        raise InstagramImportError("Não foi possível ler o arquivo de cookies do Instagram.") from exc
+        raise InstagramSessionError("Não foi possível ler o arquivo de cookies do Instagram.") from exc
     cookies = jar.get_cookies_for_url("https://www.instagram.com/")
     if not any(c.name == "sessionid" and c.value for c in cookies):
-        raise InstagramImportError(
+        raise InstagramSessionError(
             "O arquivo de cookies não tem um sessionid utilizável para www.instagram.com. "
             "Confira se o cookie está presente e dentro da validade."
         )
@@ -178,7 +217,7 @@ def _resolver_link_compartilhado(url: str, jar: YoutubeDLCookieJar | None = None
             codigo = exc.code
             exc.close()
             if codigo == 429:
-                raise InstagramRateLimitError(headers.get("Retry-After")) from exc
+                raise InstagramRateLimitError(headers.get("Retry-After"), "compartilhamento") from exc
             if codigo not in (301, 302, 303, 307, 308) or not location:
                 break
             try:
@@ -307,18 +346,18 @@ def _executar_download(
 
     try:
         return _rodar(True)
-    except InstagramRateLimitError:
+    except InstagramImportError:
         raise
     except Exception as exc:
         # Algumas respostas do Instagram falham apenas com determinada
         # impressão digital TLS. Tenta o transporte padrão UMA vez também
         # para respostas vazias/JSON inválido, sem trocar cookies ou URL.
         motivo = str(exc).lower()
-        if ("impersonat" in motivo or "401" in motivo or "403" in motivo
+        if ("impersonat" in motivo
                 or _erro_resposta_instagram_invalida(motivo)):
             try:
                 return _rodar(False)
-            except InstagramRateLimitError:
+            except InstagramImportError:
                 raise
             except Exception as erro_fallback:
                 # Preserva erro mais útil se o fallback também falhar.

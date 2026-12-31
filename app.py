@@ -1467,7 +1467,19 @@ def _executar_importacao_instagram(job_id, url):
                     espera = max(1, int(retorno.get("retry_after") or 60))
                     INSTAGRAM_PAUSA_ATE = time.monotonic() + espera
                     IMPORTACOES[job_id].update(estado="erro", **_pausa_instagram())
-                app.logger.warning("Instagram HTTP 429. Importações pausadas por %s s.", espera)
+                app.logger.warning(
+                    "Instagram HTTP 429 tarefa=%s etapa=%s cookies_configurados=%s "
+                    "cabecalho_retry_after=%s pausa=%ss",
+                    job_id[:8], retorno.get("etapa", "indeterminada"),
+                    "sim" if any(os.getenv(k, "").strip() for k in ("INSTAGRAM_COOKIES_B64", "INSTAGRAM_COOKIES")) else "nao",
+                    "sim" if retorno.get("com_cabecalho") else "nao", espera,
+                )
+                return
+            if retorno.get("codigo") == "instagram_sessao":
+                erro = retorno.get("erro") or "Verifique a sessão do Instagram."
+                with IMPORTACOES_LOCK:
+                    IMPORTACOES[job_id].update(estado="erro", codigo="instagram_sessao", erro=erro)
+                app.logger.warning("Instagram tarefa=%s erro=instagram_sessao. %s", job_id[:8], erro)
                 return
             if not retorno.get("ok"):
                 raise RuntimeError(str(retorno.get("erro") or "Falha ao importar o Reels."))
@@ -1495,7 +1507,7 @@ def _executar_importacao_instagram(job_id, url):
 
 @app.route("/importar-instagram/health", methods=["GET"])
 def health_importacao_instagram():
-    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "pausa-429-v1"})
+    return jsonify({"ok": True, "servico": "importar-instagram", "versao": "sessao-429-v2"})
 
 
 @app.route("/importar-instagram", methods=["POST"])
@@ -1543,8 +1555,9 @@ def status_importacao_instagram(job_id):
             resposta["resultado"] = tarefa["resultado"]
         elif tarefa["estado"] == "erro":
             resposta["erro"] = tarefa.get("erro") or "Não foi possível importar o Reels."
-            if tarefa.get("codigo") == "instagram_429":
+            if tarefa.get("codigo"):
                 resposta["codigo"] = tarefa["codigo"]
+            if tarefa.get("codigo") == "instagram_429":
                 resposta["retry_after"] = max(0, math.ceil(INSTAGRAM_PAUSA_ATE - time.monotonic()))
     return jsonify(resposta)
 
