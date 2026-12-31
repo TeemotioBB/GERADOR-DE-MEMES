@@ -16,6 +16,11 @@ def main():
             limite_mb=int(p.get("limite_mb") or 200),
         )
         print(json.dumps({"ok": True, "path": caminho, "nome": nome}, ensure_ascii=False))
+    except instagram_import.InstagramRateLimitError as exc:
+        print(json.dumps({
+            "ok": False, "esperado": True, "codigo": "instagram_429",
+            "erro": str(exc), "retry_after": exc.segundos,
+        }, ensure_ascii=False))
     except instagram_import.InstagramImportError as exc:
         # Erro esperado (URL inválida, cookies, bloqueio) continua amigável na interface.
         print(json.dumps({"ok": False, "esperado": True, "erro": str(exc)}, ensure_ascii=False))

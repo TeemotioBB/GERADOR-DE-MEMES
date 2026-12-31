@@ -14,10 +14,12 @@ Variáveis aceitas:
 from __future__ import annotations
 
 import base64
+import math
 import os
 import re
 import tempfile
-from http.cookiejar import MozillaCookieJar
+import time
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
@@ -25,6 +27,8 @@ from pathlib import Path
 from instagram_urls import InstagramURLInvalid, normalizar_url_instagram as _normalizar_url
 
 import yt_dlp
+from yt_dlp.cookies import YoutubeDLCookieJar
+from yt_dlp.networking.exceptions import HTTPError as YtdlpHTTPError
 
 # curl-cffi permite ao yt-dlp imitar o TLS de um navegador real.
 try:
@@ -38,6 +42,41 @@ except Exception:
 
 class InstagramImportError(RuntimeError):
     """Erro esperado e seguro para mostrar ao usuário."""
+
+
+def _segundos_de_espera(valor):
+    """Retry-After pode ser uma duração em segundos ou uma data HTTP."""
+    if valor:
+        try:
+            if valor.strip().isdigit():
+                return max(1, int(valor))
+            data = parsedate_to_datetime(valor)
+            return max(1, math.ceil(data.timestamp() - time.time()))
+        except (ValueError, TypeError, OSError, OverflowError):
+            pass
+    return 60  # Pausa local quando o Instagram não especifica um prazo.
+
+
+class InstagramRateLimitError(InstagramImportError):
+    def __init__(self, retry_after=None):
+        self.segundos = _segundos_de_espera(retry_after)
+        super().__init__(
+            "O Instagram limitou as requisições (HTTP 429). "
+            "Tente mais tarde ou envie o vídeo em MP4."
+        )
+
+
+class _InstagramDL(yt_dlp.YoutubeDL):
+    def urlopen(self, req):
+        # Interrompe inclusive consultas opcionais do extrator no primeiro 429.
+        try:
+            return super().urlopen(req)
+        except YtdlpHTTPError as exc:
+            if exc.status != 429:
+                raise
+            espera = exc.response.headers.get("Retry-After")
+            exc.close()
+            raise InstagramRateLimitError(espera) from exc
 
 
 def normalizar_url_instagram(url: str) -> str:
@@ -93,18 +132,29 @@ class _SemRedirecionamento(HTTPRedirectHandler):
         return None
 
 
-def _resolver_link_compartilhado(url: str, cookiefile: str | None = None) -> str:
+def _ler_sessao(cookiefile: str) -> YoutubeDLCookieJar:
+    # Mesmas regras do extrator para #HttpOnly_, expiração zero e domínio.
+    jar = YoutubeDLCookieJar(cookiefile)
+    try:
+        jar.load()
+    except (OSError, ValueError) as exc:
+        raise InstagramImportError("Não foi possível ler o arquivo de cookies do Instagram.") from exc
+    cookies = jar.get_cookies_for_url("https://www.instagram.com/")
+    if not any(c.name == "sessionid" and c.value for c in cookies):
+        raise InstagramImportError(
+            "O arquivo de cookies não tem um sessionid utilizável para www.instagram.com. "
+            "Confira se o cookie está presente e dentro da validade."
+        )
+    return jar
+
+
+def _resolver_link_compartilhado(url: str, jar: YoutubeDLCookieJar | None = None) -> str:
     """Resolve apenas redirecionamentos para posts ou shares do Instagram."""
     atual = normalizar_url_instagram(url)
     if not atual.startswith("https://www.instagram.com/share/"):
         return atual
     handlers = [_SemRedirecionamento()]
-    if cookiefile:
-        jar = MozillaCookieJar(cookiefile)
-        try:
-            jar.load(ignore_discard=True, ignore_expires=False)
-        except (OSError, ValueError) as exc:
-            raise InstagramImportError("Não foi possível ler os cookies para resolver o link compartilhado.") from exc
+    if jar is not None:
         handlers.append(HTTPCookieProcessor(jar))
     opener = build_opener(*handlers)
     vistos = set()
@@ -123,9 +173,12 @@ def _resolver_link_compartilhado(url: str, cookiefile: str | None = None) -> str
                         return candidato
                 break
         except HTTPError as exc:
-            location = exc.headers.get("Location")
+            headers = exc.headers or {}
+            location = headers.get("Location")
             codigo = exc.code
             exc.close()
+            if codigo == 429:
+                raise InstagramRateLimitError(headers.get("Retry-After")) from exc
             if codigo not in (301, 302, 303, 307, 308) or not location:
                 break
             try:
@@ -166,9 +219,6 @@ def _erro_pede_autenticacao(mensagem: str) -> bool:
         "401: unauthorized",
         "http error 403",
         "403: forbidden",
-        "http error 429",
-        "too many requests",
-        "rate-limit reached",
     )
     return any(sinal in texto for sinal in sinais)
 
@@ -243,14 +293,22 @@ def _executar_download(
             cookiefile=cookiefile,
             usar_impersonate=usar_impersonate,
         )
-        with yt_dlp.YoutubeDL(opcoes) as ydl:
-            return ydl.extract_info(url, download=True)
+        with _InstagramDL(opcoes) as ydl:
+            try:
+                return ydl.extract_info(url, download=True)
+            except yt_dlp.utils.DownloadError as exc:
+                # Alguns downloads só repassam o erro como texto.
+                if re.search(r"http(?:\s*error)?\s+429\b|too many requests", str(exc), re.I):
+                    raise InstagramRateLimitError() from exc
+                raise
 
     if not _TEM_IMPERSONATE:
         return _rodar(False)
 
     try:
         return _rodar(True)
+    except InstagramRateLimitError:
+        raise
     except Exception as exc:
         # Algumas respostas do Instagram falham apenas com determinada
         # impressão digital TLS. Tenta o transporte padrão UMA vez também
@@ -260,6 +318,8 @@ def _executar_download(
                 or _erro_resposta_instagram_invalida(motivo)):
             try:
                 return _rodar(False)
+            except InstagramRateLimitError:
+                raise
             except Exception as erro_fallback:
                 # Preserva erro mais útil se o fallback também falhar.
                 if _erro_resposta_instagram_invalida(motivo) and not _erro_resposta_instagram_invalida(str(erro_fallback)):
@@ -288,19 +348,8 @@ def baixar_video_instagram(
     try:
         # Evita solicitar posts anonimamente quando há uma sessão configurada.
         cookiefile = _criar_arquivo_cookies_temporario()
-        if cookiefile:
-            # Validar estrutura antes da solicitação; não imprimir cookies nem valores.
-            with open(cookiefile, encoding="utf-8") as f:
-                linhas = [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
-            entradas = [l.split("\t") for l in linhas]
-            cookies_ig = [e for e in entradas if len(e) >= 7 and e[0].lstrip(".").endswith("instagram.com")]
-            nomes = {e[5] for e in cookies_ig}
-            if "sessionid" not in nomes:
-                raise InstagramImportError(
-                    "INSTAGRAM_COOKIES_B64 foi lido, mas não contém sessionid para instagram.com. "
-                    "Exporte novamente os cookies com o Instagram conectado."
-                )
-        url_limpa = _resolver_link_compartilhado(url_limpa, cookiefile)
+        jar = _ler_sessao(cookiefile) if cookiefile else None
+        url_limpa = _resolver_link_compartilhado(url_limpa, jar)
         try:
             info = _executar_download(
                 url_limpa, template, limite_bytes, limite_mb, cookiefile=cookiefile
