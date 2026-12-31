@@ -1148,6 +1148,16 @@ https://www.instagram.com/reel/..."></textarea>
         render();
         if (it.frame) lerLegenda(it);
       } catch(err){
+        if (err.message?.includes('(HTTP 429)')) {
+          const pendentes = lote.slice(i).filter(item => itens.includes(item));
+          itens = itens.filter(item => !pendentes.includes(item));
+          inputInstagram.value = pendentes.map(item => item.urlInstagram).join('\n');
+          render();
+          statusImportar.textContent = `${err.message} ${sucessos} importado(s), ${falhas} erro(s) anterior(es). ${pendentes.length} link(s) ficaram no campo para tentar depois.`;
+          statusImportar.className = 'importar-status erro';
+          btnImportar.disabled = false;
+          return;
+        }
         falhas++;
         it.estado = 'erro_analise';
         it.msgErro = err.name === 'AbortError'
