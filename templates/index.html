@@ -1017,6 +1017,7 @@ https://www.instagram.com/reel/..."></textarea>
     // Aceita links completos, sem protocolo, mobile e colados junto com texto.
     const encontrados = texto.match(/(?<![A-Za-z0-9_.@:/-])(?:https?:\/\/)?(?:(?:www|m)\.)?instagram\.com\/[^\s<>"'\[\]\\\u200B-\u200D\uFEFF]+/gi) || [];
     const links = new Set();
+    const publicacoes = new Set();
     for (let candidato of encontrados){
       candidato = candidato.replace(/[),.;]+$/, '');
       if (!/^https?:\/\//i.test(candidato)) candidato = 'https://' + candidato;
@@ -1030,7 +1031,9 @@ https://www.instagram.com/reel/..."></textarea>
           continue;
         }
         const match = url.pathname.match(/^\/(?:[A-Za-z0-9_.]+\/)?(reel|reels|p)\/([A-Za-z0-9_-]+)\/?$/i);
-        if (!match) continue;
+        // /p/ e /reel/ com o mesmo código consultam a mesma mídia.
+        if (!match || publicacoes.has(match[2])) continue;
+        publicacoes.add(match[2]);
         const tipo = match[1].toLowerCase() === 'p' ? 'p' : 'reel';
         links.add(`https://www.instagram.com/${tipo}/${match[2]}/`);
       } catch (_) { /* ignora candidato inválido */ }
@@ -1180,7 +1183,7 @@ https://www.instagram.com/reel/..."></textarea>
         render();
         if (it.frame) lerLegenda(it);
       } catch(err){
-        if (err.codigo === 'instagram_429'){
+        if (err.codigo === 'instagram_429' || err.codigo === 'instagram_sessao'){
           // Preserva o link atual e os ainda não enviados, sem repetir os concluídos.
           if (repetir){
             it.estado = 'erro_analise';
@@ -1194,7 +1197,8 @@ https://www.instagram.com/reel/..."></textarea>
           render();
           statusImportar.textContent = err.message + (repetir ? '' : ' Os links pendentes ficaram no campo acima.');
           statusImportar.className = 'importar-status erro';
-          pausarImportacao(err.dados.retry_after ?? 60);
+          if (err.codigo === 'instagram_429') pausarImportacao(err.dados.retry_after ?? 60);
+          else btnImportar.disabled = false;
           return;
         }
         falhas++;
